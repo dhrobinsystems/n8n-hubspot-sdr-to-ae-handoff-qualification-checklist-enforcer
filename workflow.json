@@ -1,0 +1,716 @@
+{
+  "name": "n8n-hubspot-sdr-to-ae-handoff-qualification-checklist-enforcer",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      },
+      "id": "node-cron-poll",
+      "name": "Schedule Poll (Every 5m)",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [-1360, -120]
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "hubspot-sdr-handoff-intake",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "node-webhook-intake",
+      "name": "Webhook Handoff Intake",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-1360, 120],
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "YOUR_WEBHOOK_HEADER_AUTH_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "slack-ae-handoff-action-YOUR_RANDOM_SUFFIX",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "id": "node-webhook-slack-action",
+      "name": "Webhook Slack Accept/Reject Action",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [-1360, 620]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "cfg-sandbox", "name": "SANDBOX_MODE", "value": "true", "type": "string" },
+            { "id": "cfg-hubspot-base", "name": "HUBSPOT_BASE_URL", "value": "https://api.hubapi.com", "type": "string" },
+            { "id": "cfg-slack-channel", "name": "SLACK_HANDOFF_CHANNEL", "value": "YOUR_SLACK_AE_CHANNEL_NAME", "type": "string" },
+            { "id": "cfg-slack-sdr-channel", "name": "SLACK_SDR_CHANNEL", "value": "YOUR_SLACK_SDR_CHANNEL_NAME", "type": "string" },
+            { "id": "cfg-target-stage", "name": "SQL_HANDOFF_STAGE_ID", "value": "qualifiedtobuy", "type": "string" },
+            { "id": "cfg-accepted-stage", "name": "AE_ACCEPTED_STAGE_ID", "value": "presentationscheduled", "type": "string" },
+            { "id": "cfg-rejected-stage", "name": "AE_REJECTED_STAGE_ID", "value": "appointmentscheduled", "type": "string" },
+            { "id": "cfg-icp-tiers", "name": "ALLOWED_ICP_TIERS", "value": "Tier 1,Tier 2,ICP-A,ICP-B", "type": "string" },
+            { "id": "cfg-min-pain-len", "name": "MIN_PAIN_SUMMARY_LENGTH", "value": 25, "type": "number" }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "node-load-config",
+      "name": "Load & Normalize Config",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [-1100, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "id": "cond-is-webhook",
+              "leftValue": "={{ $json.body !== undefined }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-route-source",
+      "name": "Route: Webhook or Poll?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-860, 0]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.HUBSPOT_BASE_URL + '/crm/v3/objects/deals/search' }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ filterGroups: [{ filters: [{ propertyName: 'dealstage', operator: 'EQ', value: $json.SQL_HANDOFF_STAGE_ID }, { propertyName: 'ae_handoff_status', operator: 'NOT_HAS_PROPERTY' }] }, { filters: [{ propertyName: 'dealstage', operator: 'EQ', value: $json.SQL_HANDOFF_STAGE_ID }, { propertyName: 'ae_handoff_status', operator: 'IN', values: ['BLOCKED_INCOMPLETE_HANDOFF', 'REJECTED', 'SLACK_POST_FAILED'] }] }], properties: ['dealname', 'amount', 'closedate', 'dealstage', 'hubspot_owner_id', 'sdr_owner_id', 'ae_owner_id', 'ae_slack_user_id', 'icp_tier', 'pain_summary', 'attendance_confirmed', 'ae_handoff_status', 'ae_handoff_rejection_reason', 'handoff_idempotency_key'], sorts: [{ propertyName: 'hs_lastmodifieddate', direction: 'DESCENDING' }], limit: 50 }) }}",
+        "options": {}
+      },
+      "id": "node-hubspot-search-deals",
+      "name": "Search Pending SQL Deals in HubSpot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-620, -120],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Normalize webhook payloads and HubSpot search results into canonical handoff records\nconst cfg = $('Load & Normalize Config').first().json;\n// Fail-safe: sandbox unless SANDBOX_MODE is explicitly 'false'\nconst sandboxMode = String(cfg.SANDBOX_MODE ?? 'true').toLowerCase() !== 'false';\n\nconst hash = (s) => {\n  let h = 5381;\n  for (let i = 0; i < s.length; i++) {\n    h = ((h << 5) + h + s.charCodeAt(i)) | 0;\n  }\n  return (h >>> 0).toString(36);\n};\n\nconst SKIP_STATUSES = ['PENDING_AE_REVIEW', 'ACCEPTED'];\nconst normalized = [];\n\nfor (const item of $input.all()) {\n  const data = item.json || {};\n  if (data.error && !data.results && !data.body) continue;\n\n  // Webhook payloads arrive under `body`; poll results arrive at the top level\n  const src = data.body && typeof data.body === 'object' ? data.body : data;\n\n  const webhookRecords = Array.isArray(src.deals)\n    ? src.deals\n    : (src.dealId || src.objectId || src.properties)\n      ? [src]\n      : [];\n  const searchResults = Array.isArray(src.results) ? src.results : [];\n  const candidates = webhookRecords.length > 0 ? webhookRecords : searchResults;\n\n  for (const raw of candidates) {\n    const props = raw.properties || raw;\n    const dealId = String(raw.id || raw.dealId || raw.objectId || '').trim();\n    if (!dealId) continue;\n\n    const icpTier = String(props.icp_tier ?? raw.icpTier ?? '').trim();\n    const painSummary = String(props.pain_summary ?? raw.painSummary ?? '').trim();\n    const attendanceRaw = props.attendance_confirmed ?? raw.attendanceConfirmed ?? false;\n    const attendanceConfirmed =\n      attendanceRaw === true ||\n      ['true', 'yes', 'confirmed'].includes(String(attendanceRaw).toLowerCase());\n\n    const sdrOwnerId = String(props.sdr_owner_id || props.hubspot_owner_id || 'UNASSIGNED_SDR').trim();\n    const aeOwnerId = String(props.ae_owner_id || 'UNASSIGNED_AE').trim();\n    const aeSlackUserId = String(raw.aeSlackUserId || props.ae_slack_user_id || '').trim();\n    const handoffStatus = String(props.ae_handoff_status || 'UNREVIEWED').trim();\n    const lastKey = String(props.handoff_idempotency_key || '').trim();\n    const amount = Number(props.amount);\n\n    // Content-based key: changes only when the checklist inputs change\n    const idempotencyKey = dealId + '::' + hash([icpTier.toLowerCase(), painSummary, attendanceConfirmed ? '1' : '0'].join('|'));\n\n    // Already handed off / awaiting AE\n    if (SKIP_STATUSES.includes(handoffStatus)) continue;\n    // Already blocked for exactly this state; wait for the SDR to change something\n    if (handoffStatus === 'BLOCKED_INCOMPLETE_HANDOFF' && lastKey === idempotencyKey) continue;\n\n    normalized.push({\n      json: {\n        dealId,\n        dealName: String(props.dealname || raw.dealName || 'Untitled SQL Deal').trim(),\n        amount: Number.isFinite(amount) ? amount : 0,\n        closeDate: String(props.closedate || '').trim(),\n        dealStage: String(props.dealstage || cfg.SQL_HANDOFF_STAGE_ID || 'qualifiedtobuy').trim(),\n        sdrOwnerId,\n        aeOwnerId,\n        aeSlackUserId,\n        icpTier,\n        painSummary,\n        attendanceConfirmed,\n        handoffStatus,\n        existingRejectionReason: String(props.ae_handoff_rejection_reason || '').trim(),\n        idempotencyKey,\n        evaluatedAt: new Date().toISOString(),\n        sandboxMode,\n        HUBSPOT_BASE_URL: cfg.HUBSPOT_BASE_URL || 'https://api.hubapi.com',\n        SLACK_HANDOFF_CHANNEL: cfg.SLACK_HANDOFF_CHANNEL || 'YOUR_SLACK_AE_CHANNEL_NAME',\n        SLACK_SDR_CHANNEL: cfg.SLACK_SDR_CHANNEL || cfg.SLACK_HANDOFF_CHANNEL || 'YOUR_SLACK_SDR_CHANNEL_NAME',\n        SQL_HANDOFF_STAGE_ID: cfg.SQL_HANDOFF_STAGE_ID || 'qualifiedtobuy',\n        AE_ACCEPTED_STAGE_ID: cfg.AE_ACCEPTED_STAGE_ID || 'presentationscheduled',\n        AE_REJECTED_STAGE_ID: cfg.AE_REJECTED_STAGE_ID || 'appointmentscheduled',\n        ALLOWED_ICP_TIERS: cfg.ALLOWED_ICP_TIERS || 'Tier 1,Tier 2,ICP-A,ICP-B',\n        MIN_PAIN_SUMMARY_LENGTH: Number(cfg.MIN_PAIN_SUMMARY_LENGTH || 25)\n      }\n    });\n  }\n}\n\nconst seen = new Set();\nconst deduped = [];\nfor (const entry of normalized) {\n  const k = entry.json.dealId + '|' + entry.json.idempotencyKey;\n  if (!seen.has(k)) {\n    seen.add(k);\n    deduped.push(entry);\n  }\n}\n\nreturn deduped;"
+      },
+      "id": "node-normalize-candidates",
+      "name": "Normalize & Deduplicate Handoffs",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-360, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Enforce mandatory SDR-to-AE handoff qualification checklist\nconst results = [];\n\nfor (const item of $input.all()) {\n  const d = item.json;\n  const allowedTiers = String(d.ALLOWED_ICP_TIERS || '')\n    .split(',')\n    .map((s) => s.trim().toLowerCase())\n    .filter(Boolean);\n  const minLen = Number(d.MIN_PAIN_SUMMARY_LENGTH || 25);\n  const failures = [];\n\n  if (!d.icpTier) {\n    failures.push('MISSING_ICP_TIER');\n  } else if (allowedTiers.length > 0 && !allowedTiers.includes(d.icpTier.toLowerCase())) {\n    failures.push('INVALID_ICP_TIER (' + d.icpTier + ')');\n  }\n\n  if (!d.painSummary) {\n    failures.push('MISSING_PAIN_SUMMARY');\n  } else if (d.painSummary.length < minLen) {\n    failures.push('PAIN_SUMMARY_TOO_SHORT (' + d.painSummary.length + '/' + minLen + ' chars)');\n  }\n\n  if (!d.attendanceConfirmed) {\n    failures.push('ATTENDANCE_NOT_CONFIRMED');\n  }\n\n  const checklistPassed = failures.length === 0;\n\n  results.push({\n    json: {\n      ...d,\n      checklistPassed,\n      missingOrFailedChecks: failures,\n      qualificationFailureSummary: failures.join('; '),\n      nextHandoffStatus: checklistPassed ? 'PENDING_AE_REVIEW' : 'BLOCKED_INCOMPLETE_HANDOFF'\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "node-validate-checklist",
+      "name": "Evaluate Qualification Checklist",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-120, 0]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "id": "cond-checklist-passed",
+              "leftValue": "={{ $json.checklistPassed }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-qualified",
+      "name": "Checklist Passed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [120, 0]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build Slack Block Kit review card with interactive Accept and Reject buttons\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst tick = '`';\n\nreturn $input.all().map((entry) => {\n  const d = entry.json;\n  const aeMention = d.aeSlackUserId ? '<@' + d.aeSlackUserId + '>' : 'AE Owner ID: ' + d.aeOwnerId;\n  const formattedAmount = new Intl.NumberFormat('en-US', {\n    style: 'currency',\n    currency: 'USD',\n    maximumFractionDigits: 0\n  }).format(Number(d.amount || 0));\n\n  const pain = esc(d.painSummary.length > 2500 ? d.painSummary.slice(0, 2500) + '...' : d.painSummary);\n\n  // The target stage is NOT carried in the button value; it is resolved from config on click\n  const acceptValue = JSON.stringify({\n    action: 'ACCEPT',\n    dealId: d.dealId,\n    dealName: d.dealName.slice(0, 100),\n    idempotencyKey: d.idempotencyKey\n  });\n\n  const rejectValue = JSON.stringify({\n    action: 'REJECT',\n    dealId: d.dealId,\n    dealName: d.dealName.slice(0, 100),\n    idempotencyKey: d.idempotencyKey,\n    reason: 'Incomplete qualification or misaligned SQL handoff (AE rejected via Slack)'\n  });\n\n  const blocks = [\n    {\n      type: 'header',\n      text: {\n        type: 'plain_text',\n        text: ('SQL Handoff Ready for AE Review: ' + d.dealName).slice(0, 150),\n        emoji: true\n      }\n    },\n    {\n      type: 'section',\n      fields: [\n        { type: 'mrkdwn', text: '*Deal ID:*\\n' + tick + d.dealId + tick },\n        { type: 'mrkdwn', text: '*Amount:*\\n' + formattedAmount },\n        { type: 'mrkdwn', text: '*ICP Tier:*\\n' + esc(d.icpTier) },\n        { type: 'mrkdwn', text: '*Attendance Confirmed:*\\nYes :white_check_mark:' },\n        { type: 'mrkdwn', text: '*Assigned AE:*\\n' + aeMention },\n        { type: 'mrkdwn', text: '*SDR Owner ID:*\\n' + tick + d.sdrOwnerId + tick }\n      ]\n    },\n    {\n      type: 'section',\n      text: {\n        type: 'mrkdwn',\n        text: '*Pain Summary:*\\n>' + pain.replace(/\\n/g, '\\n>')\n      }\n    },\n    {\n      type: 'actions',\n      block_id: 'handoff_actions_' + d.dealId,\n      elements: [\n        {\n          type: 'button',\n          action_id: 'ae_handoff_accept',\n          text: { type: 'plain_text', text: 'Accept SQL Handoff', emoji: true },\n          style: 'primary',\n          value: acceptValue\n        },\n        {\n          type: 'button',\n          action_id: 'ae_handoff_reject',\n          text: { type: 'plain_text', text: 'Reject Handoff', emoji: true },\n          style: 'danger',\n          value: rejectValue\n        }\n      ]\n    },\n    {\n      type: 'context',\n      elements: [\n        {\n          type: 'mrkdwn',\n          text: 'Idempotency Key: ' + tick + d.idempotencyKey + tick + ' | Mode: ' + (d.sandboxMode ? 'SANDBOX' : 'LIVE')\n        }\n      ]\n    }\n  ];\n\n  return {\n    json: {\n      ...d,\n      slackText: 'SQL Handoff Ready for AE Review: ' + d.dealName + ' (' + formattedAmount + ', ' + d.icpTier + ')',\n      slackBlocks: blocks\n    }\n  };\n});"
+      },
+      "id": "node-build-slack-payload",
+      "name": "Build Slack AE Review Card",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [360, -160]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "id": "cond-live-qualified",
+              "leftValue": "={{ $json.sandboxMode }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "false", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-live-qualified",
+      "name": "Live Mode Enabled (Qualified)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [600, -160]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $json.HUBSPOT_BASE_URL + '/crm/v3/objects/deals/' + $json.dealId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { ae_handoff_status: 'PENDING_AE_REVIEW', handoff_idempotency_key: $json.idempotencyKey } }) }}",
+        "options": {}
+      },
+      "id": "node-hubspot-mark-pending",
+      "name": "Mark Deal PENDING_AE_REVIEW in HubSpot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [840, -260],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $('Build Slack AE Review Card').item.json.SLACK_HANDOFF_CHANNEL, text: $('Build Slack AE Review Card').item.json.slackText, blocks: $('Build Slack AE Review Card').item.json.slackBlocks }) }}",
+        "options": {}
+      },
+      "id": "node-slack-post-review",
+      "name": "Post AE Handoff Card to Slack",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, -260],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "id": "cond-slack-review-ok",
+              "leftValue": "={{ $json.ok === true }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-slack-review-ok",
+      "name": "Slack Post OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1320, -260]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $('Build Slack AE Review Card').item.json.HUBSPOT_BASE_URL + '/crm/v3/objects/deals/' + $('Build Slack AE Review Card').item.json.dealId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { ae_handoff_status: 'SLACK_POST_FAILED', handoff_idempotency_key: '' } }) }}",
+        "options": {}
+      },
+      "id": "node-hubspot-revert-claim",
+      "name": "Revert Claim in HubSpot (Slack Failed)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1320, -100],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sandbox output for qualified handoffs (no Slack post, no HubSpot write)\nreturn $input.all().map((item) => ({\n  json: {\n    mode: 'SANDBOX',\n    outcome: 'WOULD_MARK_PENDING_AE_REVIEW_AND_POST_SLACK_CARD',\n    dealId: item.json.dealId,\n    dealName: item.json.dealName,\n    slackChannel: item.json.SLACK_HANDOFF_CHANNEL,\n    idempotencyKey: item.json.idempotencyKey,\n    timestamp: new Date().toISOString()\n  }\n}));"
+      },
+      "id": "node-sandbox-qualified",
+      "name": "Log Sandbox Qualified Handoff",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [840, -60]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build remediation feedback when mandatory checklist fields fail\nconst esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst tick = '`';\n\nreturn $input.all().map((item) => {\n  const d = item.json;\n  const remediationText = [\n    'Handoff blocked for deal *' + esc(d.dealName) + '* (' + tick + d.dealId + tick + ').',\n    '*Missing / Failed Checks:* ' + esc(d.qualificationFailureSummary),\n    '*Required Actions Before AE Handoff:*',\n    '- Set valid ' + tick + 'icp_tier' + tick + ' (' + esc(d.ALLOWED_ICP_TIERS) + ')',\n    '- Provide ' + tick + 'pain_summary' + tick + ' with at least ' + d.MIN_PAIN_SUMMARY_LENGTH + ' characters',\n    '- Confirm prospect attendance (' + tick + 'attendance_confirmed = true' + tick + ')'\n  ].join('\\n');\n\n  return {\n    json: {\n      ...d,\n      remediationText\n    }\n  };\n});"
+      },
+      "id": "node-build-blocked-remediation",
+      "name": "Build Blocked Handoff Remediation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [360, 200]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "id": "cond-live-blocked",
+              "leftValue": "={{ $json.sandboxMode }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "false", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-live-blocked",
+      "name": "Live Mode Enabled (Blocked)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [600, 200]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $json.HUBSPOT_BASE_URL + '/crm/v3/objects/deals/' + $json.dealId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: { ae_handoff_status: 'BLOCKED_INCOMPLETE_HANDOFF', ae_handoff_rejection_reason: $json.qualificationFailureSummary, handoff_idempotency_key: $json.idempotencyKey } }) }}",
+        "options": {}
+      },
+      "id": "node-hubspot-mark-blocked",
+      "name": "Mark Deal Blocked in HubSpot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [840, 160],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "slackApi",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ channel: $('Build Blocked Handoff Remediation').item.json.SLACK_SDR_CHANNEL, text: $('Build Blocked Handoff Remediation').item.json.remediationText }) }}",
+        "options": {}
+      },
+      "id": "node-slack-notify-blocked",
+      "name": "Notify SDR Channel of Blocked Handoff",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1080, 160],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "slackApi": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "YOUR_SLACK_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "id": "cond-slack-notify-ok",
+              "leftValue": "={{ $json.ok === true }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-slack-notify-ok",
+      "name": "Slack Notify OK?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [1320, 160]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sandbox log for blocked handoffs (no HubSpot write, no Slack post)\nreturn $input.all().map((item) => ({\n  json: {\n    mode: 'SANDBOX',\n    outcome: 'WOULD_MARK_BLOCKED_AND_NOTIFY_SDR',\n    dealId: item.json.dealId,\n    dealName: item.json.dealName,\n    missingOrFailedChecks: item.json.missingOrFailedChecks,\n    timestamp: new Date().toISOString()\n  }\n}));"
+      },
+      "id": "node-sandbox-blocked",
+      "name": "Log Sandbox Blocked Handoff",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [840, 320]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForEachItem",
+        "jsCode": "// Surface real failures (HubSpot/Slack errors) instead of mislabeling them as sandbox runs\nlet dealId = null;\nlet slackError = null;\ntry { dealId = $('Evaluate Qualification Checklist').item.json.dealId; } catch (_e) {}\ntry {\n  const s = $('Post AE Handoff Card to Slack').item.json;\n  slackError = s && s.error ? s.error : null;\n} catch (_e) {}\n\nreturn {\n  json: {\n    mode: 'ERROR',\n    outcome: 'HANDOFF_STEP_FAILED',\n    dealId,\n    slackError,\n    detail: $json.error || $json.message || $json.status || 'see the failed node output in this execution',\n    timestamp: new Date().toISOString()\n  }\n};"
+      },
+      "id": "node-log-handoff-error",
+      "name": "Log Handoff Error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1600, 0]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            { "id": "cfg2-sandbox", "name": "SANDBOX_MODE", "value": "true", "type": "string" },
+            { "id": "cfg2-hubspot-base", "name": "HUBSPOT_BASE_URL", "value": "https://api.hubapi.com", "type": "string" },
+            { "id": "cfg2-accepted-stage", "name": "AE_ACCEPTED_STAGE_ID", "value": "presentationscheduled", "type": "string" },
+            { "id": "cfg2-rejected-stage", "name": "AE_REJECTED_STAGE_ID", "value": "appointmentscheduled", "type": "string" }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "node-load-config-slack",
+      "name": "Load Config (Slack Action)",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [-1100, 620]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Parse Slack block_actions payload (or a direct JSON test payload) for AE Accept / Reject\nconst cfg = $('Load Config (Slack Action)').first().json;\nconst sandboxMode = String(cfg.SANDBOX_MODE ?? 'true').toLowerCase() !== 'false';\nconst tick = '`';\nconst items = [];\n\nfor (const item of $input.all()) {\n  const body = item.json.body || {};\n  let payload = body;\n  if (typeof body.payload === 'string') {\n    try { payload = JSON.parse(body.payload); } catch (_e) { payload = {}; }\n  }\n\n  const actionObj = Array.isArray(payload.actions) && payload.actions.length > 0 ? payload.actions[0] : {};\n  let actionMeta = body;\n  if (typeof actionObj.value === 'string') {\n    try { actionMeta = JSON.parse(actionObj.value); } catch (_e) { actionMeta = {}; }\n  }\n\n  const actorUser = payload.user || {};\n  const actorId = String(actorUser.id || actorUser.username || body.actorId || 'UNKNOWN_AE');\n  const actorName = String(actorUser.name || actorUser.username || body.actorName || actorId);\n  const mention = /^[UW][A-Z0-9]+$/.test(actorId) ? '<@' + actorId + '>' : actorName;\n\n  const decision = String(actionMeta.action || body.action || 'UNKNOWN').toUpperCase();\n  const isAccepted = decision === 'ACCEPT';\n  const dealId = String(actionMeta.dealId || body.dealId || '').trim();\n  // HubSpot deal IDs are numeric; reject anything else before it reaches a URL\n  const valid = /^\\d+$/.test(dealId) && (decision === 'ACCEPT' || decision === 'REJECT');\n\n  const rejectionReason = isAccepted\n    ? ''\n    : String(actionMeta.reason || body.rejection_reason || 'Rejected by AE in Slack handoff review');\n\n  // Target stage always comes from config, never from the request payload\n  const targetStage = isAccepted ? cfg.AE_ACCEPTED_STAGE_ID : cfg.AE_REJECTED_STAGE_ID;\n  const reviewedAt = new Date().toISOString();\n\n  const propertiesToUpdate = isAccepted\n    ? {\n        dealstage: targetStage,\n        ae_handoff_status: 'ACCEPTED',\n        ae_handoff_reviewed_by: actorName,\n        ae_handoff_reviewed_at: reviewedAt,\n        ae_handoff_rejection_reason: ''\n      }\n    : {\n        dealstage: targetStage,\n        ae_handoff_status: 'REJECTED',\n        ae_handoff_reviewed_by: actorName,\n        ae_handoff_reviewed_at: reviewedAt,\n        ae_handoff_rejection_reason: rejectionReason,\n        // Clear the key so the deal is re-evaluated if it returns to the SQL stage\n        handoff_idempotency_key: ''\n      };\n\n  items.push({\n    json: {\n      sandboxMode,\n      valid,\n      hubspotBaseUrl: cfg.HUBSPOT_BASE_URL || 'https://api.hubapi.com',\n      responseUrl: String(payload.response_url || ''),\n      dealId,\n      dealName: String(actionMeta.dealName || body.dealName || dealId),\n      decision,\n      isAccepted,\n      targetStage,\n      rejectionReason,\n      actorId,\n      actorName,\n      propertiesToUpdate,\n      statusMessage: isAccepted\n        ? ':white_check_mark: SQL handoff *ACCEPTED* by ' + mention + ' for deal ' + tick + dealId + tick + ' (stage -> ' + tick + targetStage + tick + ').'\n        : ':x: SQL handoff *REJECTED* by ' + mention + ' for deal ' + tick + dealId + tick + ' (stage -> ' + tick + targetStage + tick + '). Reason: _' + rejectionReason + '_'\n    }\n  });\n}\n\nreturn items;"
+      },
+      "id": "node-parse-slack-action",
+      "name": "Parse AE Slack Action Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-860, 620]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "id": "cond-valid-action",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "true", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-valid-action",
+      "name": "Valid AE Action?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-620, 620]
+    },
+    {
+      "parameters": {},
+      "id": "node-ignore-invalid",
+      "name": "Ignore Invalid Action",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [-380, 760]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": { "caseSensitive": true, "leftValue": "", "typeValidation": "strict", "version": 2 },
+          "conditions": [
+            {
+              "id": "cond-slack-live",
+              "leftValue": "={{ $json.sandboxMode }}",
+              "rightValue": "",
+              "operator": { "type": "boolean", "operation": "false", "singleValue": true }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "node-if-slack-live",
+      "name": "Live Mode Enabled (AE Action)?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [-380, 560]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $json.hubspotBaseUrl + '/crm/v3/objects/deals/' + $json.dealId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "hubspotAppToken",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ properties: $json.propertiesToUpdate }) }}",
+        "options": {}
+      },
+      "id": "node-hubspot-apply-ae-decision",
+      "name": "Update Deal Stage & Rejection Reason in HubSpot",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [-120, 500],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500,
+      "onError": "continueErrorOutput",
+      "credentials": {
+        "hubspotAppToken": {
+          "id": "YOUR_CREDENTIAL_ID",
+          "name": "YOUR_HUBSPOT_CREDENTIAL"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Sandbox log for AE decisions (no HubSpot write, no Slack reply)\nreturn $input.all().map((item) => ({\n  json: {\n    mode: 'SANDBOX',\n    outcome: 'WOULD_APPLY_AE_DECISION',\n    dealId: item.json.dealId,\n    decision: item.json.decision,\n    propertiesToUpdate: item.json.propertiesToUpdate,\n    timestamp: new Date().toISOString()\n  }\n}));"
+      },
+      "id": "node-sandbox-ae-action",
+      "name": "Log Sandbox AE Action",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [-120, 660]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Build the follow-up message for Slack's response_url (runs after both HubSpot success and error outputs)\nconst parsed = $('Parse AE Slack Action Payload').first().json;\nconst tick = '`';\n\nreturn $input.all().map((i) => {\n  const failed = !!i.json.error || !i.json.id;\n  const text = failed\n    ? ':warning: HubSpot update failed for deal ' + tick + parsed.dealId + tick + '. The deal was not changed; please try again or update it manually.'\n    : parsed.statusMessage;\n\n  return {\n    json: {\n      responseUrl: parsed.responseUrl,\n      payload: {\n        // Only replace the card (removing the buttons) when the update succeeded\n        replace_original: !failed,\n        text\n      }\n    }\n  };\n});"
+      },
+      "id": "node-build-slack-result",
+      "name": "Build Slack Result Message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [140, 500]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.responseUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.payload) }}",
+        "options": {}
+      },
+      "id": "node-post-slack-result",
+      "name": "Post Result to Slack (response_url)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [380, 500],
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "Schedule Poll (Every 5m)": {
+      "main": [[{ "node": "Load & Normalize Config", "type": "main", "index": 0 }]]
+    },
+    "Webhook Handoff Intake": {
+      "main": [[{ "node": "Load & Normalize Config", "type": "main", "index": 0 }]]
+    },
+    "Load & Normalize Config": {
+      "main": [[{ "node": "Route: Webhook or Poll?", "type": "main", "index": 0 }]]
+    },
+    "Route: Webhook or Poll?": {
+      "main": [
+        [{ "node": "Normalize & Deduplicate Handoffs", "type": "main", "index": 0 }],
+        [{ "node": "Search Pending SQL Deals in HubSpot", "type": "main", "index": 0 }]
+      ]
+    },
+    "Search Pending SQL Deals in HubSpot": {
+      "main": [
+        [{ "node": "Normalize & Deduplicate Handoffs", "type": "main", "index": 0 }],
+        [{ "node": "Log Handoff Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Normalize & Deduplicate Handoffs": {
+      "main": [[{ "node": "Evaluate Qualification Checklist", "type": "main", "index": 0 }]]
+    },
+    "Evaluate Qualification Checklist": {
+      "main": [[{ "node": "Checklist Passed?", "type": "main", "index": 0 }]]
+    },
+    "Checklist Passed?": {
+      "main": [
+        [{ "node": "Build Slack AE Review Card", "type": "main", "index": 0 }],
+        [{ "node": "Build Blocked Handoff Remediation", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build Slack AE Review Card": {
+      "main": [[{ "node": "Live Mode Enabled (Qualified)?", "type": "main", "index": 0 }]]
+    },
+    "Live Mode Enabled (Qualified)?": {
+      "main": [
+        [{ "node": "Mark Deal PENDING_AE_REVIEW in HubSpot", "type": "main", "index": 0 }],
+        [{ "node": "Log Sandbox Qualified Handoff", "type": "main", "index": 0 }]
+      ]
+    },
+    "Mark Deal PENDING_AE_REVIEW in HubSpot": {
+      "main": [
+        [{ "node": "Post AE Handoff Card to Slack", "type": "main", "index": 0 }],
+        [{ "node": "Log Handoff Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Post AE Handoff Card to Slack": {
+      "main": [
+        [{ "node": "Slack Post OK?", "type": "main", "index": 0 }],
+        [{ "node": "Revert Claim in HubSpot (Slack Failed)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Slack Post OK?": {
+      "main": [
+        [],
+        [{ "node": "Revert Claim in HubSpot (Slack Failed)", "type": "main", "index": 0 }]
+      ]
+    },
+    "Revert Claim in HubSpot (Slack Failed)": {
+      "main": [
+        [{ "node": "Log Handoff Error", "type": "main", "index": 0 }],
+        [{ "node": "Log Handoff Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build Blocked Handoff Remediation": {
+      "main": [[{ "node": "Live Mode Enabled (Blocked)?", "type": "main", "index": 0 }]]
+    },
+    "Live Mode Enabled (Blocked)?": {
+      "main": [
+        [{ "node": "Mark Deal Blocked in HubSpot", "type": "main", "index": 0 }],
+        [{ "node": "Log Sandbox Blocked Handoff", "type": "main", "index": 0 }]
+      ]
+    },
+    "Mark Deal Blocked in HubSpot": {
+      "main": [
+        [{ "node": "Notify SDR Channel of Blocked Handoff", "type": "main", "index": 0 }],
+        [{ "node": "Log Handoff Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Notify SDR Channel of Blocked Handoff": {
+      "main": [
+        [{ "node": "Slack Notify OK?", "type": "main", "index": 0 }],
+        [{ "node": "Log Handoff Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Slack Notify OK?": {
+      "main": [
+        [],
+        [{ "node": "Log Handoff Error", "type": "main", "index": 0 }]
+      ]
+    },
+    "Webhook Slack Accept/Reject Action": {
+      "main": [[{ "node": "Load Config (Slack Action)", "type": "main", "index": 0 }]]
+    },
+    "Load Config (Slack Action)": {
+      "main": [[{ "node": "Parse AE Slack Action Payload", "type": "main", "index": 0 }]]
+    },
+    "Parse AE Slack Action Payload": {
+      "main": [[{ "node": "Valid AE Action?", "type": "main", "index": 0 }]]
+    },
+    "Valid AE Action?": {
+      "main": [
+        [{ "node": "Live Mode Enabled (AE Action)?", "type": "main", "index": 0 }],
+        [{ "node": "Ignore Invalid Action", "type": "main", "index": 0 }]
+      ]
+    },
+    "Live Mode Enabled (AE Action)?": {
+      "main": [
+        [{ "node": "Update Deal Stage & Rejection Reason in HubSpot", "type": "main", "index": 0 }],
+        [{ "node": "Log Sandbox AE Action", "type": "main", "index": 0 }]
+      ]
+    },
+    "Update Deal Stage & Rejection Reason in HubSpot": {
+      "main": [
+        [{ "node": "Build Slack Result Message", "type": "main", "index": 0 }],
+        [{ "node": "Build Slack Result Message", "type": "main", "index": 0 }]
+      ]
+    },
+    "Build Slack Result Message": {
+      "main": [[{ "node": "Post Result to Slack (response_url)", "type": "main", "index": 0 }]]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  }
+}

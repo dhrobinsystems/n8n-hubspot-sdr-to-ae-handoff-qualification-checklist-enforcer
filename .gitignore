@@ -1,0 +1,33 @@
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*credential*
+*credentials*
+*secret*
+
+# Test outputs, logs, and temporary artifacts
+logs/
+*.log
+coverage/
+test-results/
+tmp/
+temp/
+
+# n8n local runtime data
+.n8n/
+*.sqlite
+*.sqlite-journal
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
