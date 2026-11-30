@@ -30,6 +30,8 @@ An automated n8n workflow that intercepts Sales Development Representative (SDR)
 
 ## Architecture & Node Breakdown
 
+![Workflow Overview](./assets/workflow-overview.png)
+
 ### ASCII Flow Diagram
 
 ```text
